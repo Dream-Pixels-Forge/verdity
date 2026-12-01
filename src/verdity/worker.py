@@ -44,6 +44,12 @@ class Worker:
     Handles graceful shutdown on SIGINT/SIGTERM, exponential backoff on
     transient errors, and per-repo ordering (one message at a time per repo).
     Also runs periodic SLA escalation checks for the approval queue.
+
+    Per-repo ordering and backoff both work by *not consuming*: each cycle asks
+    the queue for the oldest message whose repo is neither in flight nor
+    backing off. A repo in backoff therefore never has messages pulled and put
+    back (which used to burn their retry budget), and other repos keep moving.
+    A failing message is nacked, so after ``max_retries`` it is dead-lettered.
     """
 
     def __init__(
@@ -66,8 +72,9 @@ class Worker:
         self._backoff_factor = backoff_factor
         self._running = False
         self._tasks: set[asyncio.Task] = set()
-        self._backoffs: dict[str, float] = {}  # repo_id → next backoff seconds
-        self._backoff_expiry_times: dict[str, float] = {}  # repo_id → monotonic expiry
+        self._failures: dict[str, int] = {}  # repo_id → consecutive failures
+        self._backoff_until: dict[str, float] = {}  # repo_id → monotonic expiry
+        self._in_flight_repos: set[str] = set()
         self._sla_check_interval = sla_check_interval
         self._sla_task: asyncio.Task | None = None
         self._approval_queue = approval_queue
@@ -112,32 +119,21 @@ class Worker:
             return await self._approval_queue.check_sla_escalations()
         return []
 
+    def _next_backoff(self, repo_id: str) -> float:
+        """Record one more failure for ``repo_id`` and return how long to wait.
+
+        The first failure waits ``backoff_initial``; each further consecutive
+        failure multiplies it by ``backoff_factor``, capped at ``backoff_max``.
+        """
+        failures = self._failures.get(repo_id, 0) + 1
+        self._failures[repo_id] = failures
+        delay = self._backoff_initial * self._backoff_factor ** (failures - 1)
+        return min(delay, self._backoff_max)
+
     async def _drain_one(self) -> None:
-        """Process a single queue cycle: consume, check backoff, dispatch."""
-        envelope = await self._queue.consume(timeout_ms=500)
-        if envelope is None:
-            # No messages — sleep briefly to avoid busy-waiting
-            await asyncio.sleep(0.1)
-            return
-
-        # Rate-limit per repo to avoid thundering herd on large repos
-        repo_id = f"{envelope.event.repo.owner}/{envelope.event.repo.name}"
-        if repo_id in self._backoffs:
-            # Check if backoff has expired; if not, nack and sleep remaining time
-            now = time.monotonic()
-            backoff_expiry = self._backoff_expiry_times.get(repo_id, 0)
-            if now < backoff_expiry:
-                remaining = backoff_expiry - now
-                logger.debug("Backing off repo %s for %.1fs remaining", repo_id, remaining)
-                # Put message back on queue for retry
-                msg_id = envelope.event.delivery_id
-                await self._queue.nack(msg_id, error_msg="backoff")
-                await asyncio.sleep(min(remaining, 1.0))
-                return
-            # Backoff expired, clear it
-            self._backoff_expiry_times.pop(repo_id, None)
-
-        # Limit concurrency
+        """Process a single queue cycle: wait for a slot, consume, dispatch."""
+        # Limit concurrency before taking a message, so none sits claimed
+        # while we wait for a free slot.
         while len(self._tasks) >= self._max_concurrent:
             done, _ = await asyncio.wait(
                 self._tasks,
@@ -150,6 +146,22 @@ class Worker:
                 except Exception as exc:
                     logger.error("Background task errored: %s", exc)
 
+        now = time.monotonic()
+        for repo, until in list(self._backoff_until.items()):
+            if until <= now:
+                del self._backoff_until[repo]
+
+        envelope = await self._queue.consume(
+            timeout_ms=500,
+            exclude_repos=self._in_flight_repos | self._backoff_until.keys(),
+        )
+        if envelope is None:
+            # Nothing eligible — sleep briefly to avoid busy-waiting
+            await asyncio.sleep(0.1)
+            return
+
+        repo_id = f"{envelope.event.repo.owner}/{envelope.event.repo.name}"
+        self._in_flight_repos.add(repo_id)
         task = asyncio.create_task(self._process_one(envelope))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -161,18 +173,17 @@ class Worker:
         try:
             run_id = await self._orchestrator.process_event(envelope)
             logger.info("Processed delivery %s → run %s", msg_id, run_id)
-            # Clear backoff on success
-            self._backoffs.pop(repo_id, None)
-            self._backoff_expiry_times.pop(repo_id, None)
+            self._failures.pop(repo_id, None)
+            self._backoff_until.pop(repo_id, None)
             await self._queue.acknowledge(msg_id)
         except Exception as exc:
             logger.exception("Failed to process delivery %s", msg_id)
-            # Exponential backoff for this repo
-            current = self._backoffs.get(repo_id, self._backoff_initial)
-            new_backoff = min(current * self._backoff_factor, self._backoff_max)
-            self._backoffs[repo_id] = new_backoff
-            self._backoff_expiry_times[repo_id] = time.monotonic() + new_backoff
+            delay = self._next_backoff(repo_id)
+            self._backoff_until[repo_id] = time.monotonic() + delay
+            # A real failure counts against the retry budget (dead-letters at max).
             await self._queue.nack(msg_id, error_msg=str(exc))
+        finally:
+            self._in_flight_repos.discard(repo_id)
 
     async def shutdown(self, signum: int | None = None, frame: Any = None) -> None:
         """Graceful shutdown: stop accepting new work, drain in-flight tasks."""

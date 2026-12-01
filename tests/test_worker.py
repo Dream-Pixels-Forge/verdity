@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 import uuid
 from contextlib import suppress
 from typing import Any
@@ -257,7 +258,8 @@ async def test_worker_processes_one_message():
     orch.process_event.assert_called_once_with(envelope)
     queue.acknowledge.assert_called_once()
     queue.nack.assert_not_called()
-    assert "test/repo" not in worker._backoffs
+    assert "test/repo" not in worker._failures
+    assert "test/repo" not in worker._in_flight_repos
 
 
 @pytest.mark.asyncio
@@ -280,8 +282,10 @@ async def test_worker_nacks_on_failure():
     queue.nack.assert_called_once()
     nack_kwargs = queue.nack.call_args[1]
     assert "boom" in nack_kwargs.get("error_msg", "")
-    assert "fail/repo" in worker._backoffs
-    assert worker._backoffs["fail/repo"] == worker._backoff_initial * worker._backoff_factor
+    assert worker._failures["fail/repo"] == 1
+    # First failure waits exactly backoff_initial (SG-11).
+    wait = worker._backoff_until["fail/repo"] - time.monotonic()
+    assert worker._backoff_initial - 0.5 < wait <= worker._backoff_initial
 
 
 @pytest.mark.asyncio
@@ -294,13 +298,15 @@ async def test_worker_clears_backoff_on_success():
     orch.process_event = AsyncMock(return_value=uuid.uuid4())
 
     worker = Worker(queue, orch)
-    worker._backoffs["recover/repo"] = 30.0
+    worker._failures["recover/repo"] = 3
+    worker._backoff_until["recover/repo"] = 0.0
 
     queue.acknowledge = AsyncMock()
     queue.nack = AsyncMock()
 
     await worker._process_one(envelope)
-    assert "recover/repo" not in worker._backoffs
+    assert "recover/repo" not in worker._failures
+    assert "recover/repo" not in worker._backoff_until
 
 
 @pytest.mark.asyncio
@@ -319,7 +325,9 @@ async def test_worker_exponential_backoff():
         envelope = _make_envelope("slow/repo", delivery_id=str(uuid.uuid4()))
         await worker._process_one(envelope)
 
-    assert worker._backoffs["slow/repo"] == 8.0  # capped
+    assert worker._failures["slow/repo"] == 5
+    wait = worker._backoff_until["slow/repo"] - time.monotonic()
+    assert 7.5 < wait <= 8.0  # 1, 2, 4, 8, 8: capped at backoff_max
 
 
 @pytest.mark.asyncio
@@ -380,22 +388,6 @@ async def test_worker_context_manager():
 
 
 @pytest.mark.asyncio
-async def test_worker_skips_backoff_repo():
-    """Worker skips processing when repo is in backoff."""
-    queue = MagicMock()
-    orch = MagicMock()
-    orch.process_event = AsyncMock(return_value=uuid.uuid4())
-
-    worker = Worker(queue, orch)
-    queue.consume = AsyncMock(return_value=None)
-    queue.acknowledge = AsyncMock()
-    queue.nack = AsyncMock()
-
-    worker._backoffs["backoff/repo"] = 0.01
-    assert worker._backoffs["backoff/repo"] == 0.01
-
-
-@pytest.mark.asyncio
 async def test_worker_run_forever_processes_and_stops():
     """run_forever drains messages then stops when shutdown is requested."""
     from verdity.worker import Worker
@@ -450,38 +442,6 @@ async def test_worker_run_forever_sleeps_on_empty():
     envelope = await queue.consume(timeout_ms=500)
     assert envelope is None
     # Should have slept (we just verify no crash)
-
-
-@pytest.mark.asyncio
-async def test_worker_run_forever_backoff_skip():
-    """run_forever skips processing when repo is in backoff."""
-    from verdity.worker import Worker
-
-    queue = MagicMock()
-    orch = MagicMock()
-    orch.process_event = AsyncMock(return_value=uuid.uuid4())
-
-    # Use the same repo_id string for both the backoff key and the envelope
-    repo_id = "backoff/skip"
-    envelope = _make_envelope(repo_id, delivery_id="msg-bs")
-    # Also set repo.owner and repo.name to match the backoff key
-    envelope.event.repo.owner = "backoff"  # type: ignore[attr-defined]
-    envelope.event.repo.name = "skip"  # type: ignore[attr-defined]
-    queue.consume = AsyncMock(return_value=envelope)
-    queue.acknowledge = AsyncMock()
-    queue.nack = AsyncMock()
-
-    worker = Worker(queue, orch)
-    worker._running = True
-    worker._backoffs[repo_id] = 0.01
-
-    # Simulate one loop iteration
-    msg = await queue.consume(timeout_ms=500)
-    assert msg is not None
-    check_id = f"{msg.event.repo.owner}/{msg.event.repo.name}"
-    assert check_id in worker._backoffs
-    # Should skip (continue) without processing
-    assert queue.acknowledge.call_count == 0
 
 
 @pytest.mark.asyncio
@@ -540,87 +500,6 @@ def test_parse_args_custom():
     assert args.log_level == "DEBUG"
     assert args.max_concurrent == 8
     assert args.audit_path == "/tmp/audit.db"
-
-
-@pytest.mark.asyncio
-async def test_drain_one_backoff():
-    """_drain_one skips processing when repo is in backoff."""
-    from verdity.worker import Worker
-
-    queue = MagicMock()
-    orch = MagicMock()
-    orch.process_event = AsyncMock(return_value=uuid.uuid4())
-
-    msg = _make_envelope("backoff/drain", delivery_id="msg-db")
-    queue.consume = AsyncMock(return_value=msg)
-    queue.acknowledge = AsyncMock()
-    queue.nack = AsyncMock()
-
-    worker = Worker(queue, orch)
-    worker._backoffs["backoff/drain"] = 0.01
-
-    await worker._drain_one()
-    # Should have skipped due to backoff
-    assert queue.acknowledge.call_count == 0
-
-
-@pytest.mark.asyncio
-async def test_drain_one_backoff_not_expired():
-    """_drain_one nacks and sleeps when backoff hasn't expired yet."""
-    from verdity.worker import Worker
-
-    queue = MagicMock()
-    orch = MagicMock()
-    orch.process_event = AsyncMock(return_value=uuid.uuid4())
-
-    msg = _make_envelope("backoff/pending", delivery_id="msg-bp")
-    queue.consume = AsyncMock(return_value=msg)
-    queue.acknowledge = AsyncMock()
-    queue.nack = AsyncMock()
-
-    worker = Worker(queue, orch)
-    worker._backoffs["backoff/pending"] = 5.0  # 5 second backoff
-    # Set expiry to 10 seconds in the future
-    import time
-
-    worker._backoff_expiry_times["backoff/pending"] = time.monotonic() + 10.0
-
-    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
-        await worker._drain_one()
-        # Should have nacked the message
-        queue.nack.assert_called_once_with("msg-bp", error_msg="backoff")
-        # Should have slept for remaining time (capped at 1.0s)
-        mock_sleep.assert_called_once()
-        sleep_arg = mock_sleep.call_args[0][0]
-        assert sleep_arg <= 1.0  # capped at 1.0
-
-
-@pytest.mark.asyncio
-async def test_drain_one_backoff_expired():
-    """_drain_one clears expired backoff and processes message."""
-    from verdity.worker import Worker
-
-    queue = MagicMock()
-    orch = MagicMock()
-    orch.process_event = AsyncMock(return_value=uuid.uuid4())
-
-    msg = _make_envelope("backoff/expired", delivery_id="msg-be")
-    queue.consume = AsyncMock(return_value=msg)
-    queue.acknowledge = AsyncMock()
-    queue.nack = AsyncMock()
-
-    worker = Worker(queue, orch)
-    worker._backoffs["backoff/expired"] = 5.0
-    # Set expiry to 1 second in the past (already expired)
-    import time
-
-    worker._backoff_expiry_times["backoff/expired"] = time.monotonic() - 1.0
-
-    await worker._drain_one()
-    # Should have cleared the backoff expiry
-    assert "backoff/expired" not in worker._backoff_expiry_times
-    # Should have processed the message (not nacked)
-    queue.nack.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -1051,31 +930,31 @@ async def test_run_forever_full_loop():
 
 
 @pytest.mark.asyncio
-async def test_run_forever_with_backoff_and_sleep():
-    """run_forever sleeps on empty queue and handles backoff."""
-    from verdity.worker import Worker
-
+async def test_drain_one_excludes_in_flight_and_backing_off_repos():
+    """The worker never pulls a message for a repo it is processing or backing off."""
     queue = MagicMock()
-    orch = MagicMock()
-    orch.process_event = AsyncMock(return_value=uuid.uuid4())
+    queue.consume = AsyncMock(return_value=None)
+    worker = Worker(queue, MagicMock())
+    worker._in_flight_repos.add("busy/repo")
+    worker._backoff_until["cooling/repo"] = time.monotonic() + 60
 
-    msg = _make_envelope("backoff/loop", delivery_id="msg-bl")
-    queue.consume = AsyncMock(side_effect=[msg, None, None])
-    queue.acknowledge = AsyncMock()
-    queue.nack = AsyncMock()
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await worker._drain_one()
 
-    worker = Worker(queue, orch)
-    worker._running = True
-    worker._backoffs["backoff/loop"] = 0.01
+    excluded = set(queue.consume.call_args.kwargs["exclude_repos"])
+    assert excluded == {"busy/repo", "cooling/repo"}
+    queue.nack.assert_not_called()
 
-    # Simulate loop with backoff
-    envelope = await queue.consume(timeout_ms=500)
-    assert envelope is not None
-    repo_id = f"{envelope.event.repo.owner}/{envelope.event.repo.name}"
-    assert repo_id in worker._backoffs
-    # Should skip processing due to backoff
-    assert queue.acknowledge.call_count == 0
 
-    # Next consume returns None → sleep
-    envelope = await queue.consume(timeout_ms=500)
-    assert envelope is None
+@pytest.mark.asyncio
+async def test_drain_one_makes_repo_eligible_once_backoff_expires():
+    queue = MagicMock()
+    queue.consume = AsyncMock(return_value=None)
+    worker = Worker(queue, MagicMock())
+    worker._backoff_until["cooled/repo"] = time.monotonic() - 1
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        await worker._drain_one()
+
+    assert "cooled/repo" not in set(queue.consume.call_args.kwargs["exclude_repos"])
+    assert worker._backoff_until == {}

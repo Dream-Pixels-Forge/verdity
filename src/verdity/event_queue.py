@@ -11,6 +11,7 @@ Uses stdlib sqlite3 wrapped with asyncio for async compatibility.
 from __future__ import annotations
 
 import json
+from collections.abc import Collection
 from datetime import datetime
 from typing import Any
 
@@ -96,36 +97,47 @@ class EventQueue:
         return msg_id
 
     async def consume(
-        self, repo_id: str | None = None, timeout_ms: int = 500
+        self,
+        repo_id: str | None = None,
+        timeout_ms: int = 500,
+        *,
+        exclude_repos: Collection[str] | None = None,
     ) -> QueueEnvelope | None:
         """
         Dequeue the oldest pending message for the given repo (or any repo if None).
         Returns None if no messages are available.
+
+        ``exclude_repos`` skips those repos entirely. The worker passes the repos
+        it is already processing or backing off, which gives per-repo ordering
+        and lets other repos make progress (SG-11).
         """
         if self._conn is None:
             raise RuntimeError("EventQueue is not connected. Call connect() first.")
+        excluded = sorted(exclude_repos or ())
+        exclude_sql = f" AND repo_id NOT IN ({', '.join('?' * len(excluded))})" if excluded else ""
         if repo_id:
             # Escape LIKE wildcards in repo_id to prevent cross-repo matching
             escaped_repo = repo_id.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             rows = await self._conn.execute(
-                """
+                f"""
                 SELECT id, message_id, envelope_json, retry_count
                 FROM queue_messages
-                WHERE state = 'pending' AND repo_id LIKE ? ESCAPE '\\'
-                ORDER BY created_at ASC
+                WHERE state = 'pending' AND repo_id LIKE ? ESCAPE '\\'{exclude_sql}
+                ORDER BY created_at ASC, id ASC
                 LIMIT 1
                 """,
-                (escaped_repo,),
+                (escaped_repo, *excluded),
             )
         else:
             rows = await self._conn.execute(
-                """
+                f"""
                 SELECT id, message_id, envelope_json, retry_count
                 FROM queue_messages
-                WHERE state = 'pending'
-                ORDER BY created_at ASC
+                WHERE state = 'pending'{exclude_sql}
+                ORDER BY created_at ASC, id ASC
                 LIMIT 1
                 """,
+                excluded,
             )
         row = rows[0] if rows else None
 
