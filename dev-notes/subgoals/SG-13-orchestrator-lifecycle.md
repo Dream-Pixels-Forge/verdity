@@ -10,6 +10,7 @@ A long-running worker shouldn't leak memory or let a review overrun its policy t
 - The timeout is applied **twice**. `_run_specialist` wraps each `fn` in `wait_for(policy.timeout_seconds)`, and `_gather_results` *also* wraps the gather in `wait_for(policy.timeout_seconds)`. The adversarial review and metrics then run with **no** budget at all, so the wall-clock time per run can exceed `timeout_seconds`.
 - The run status is only `PARTIAL` when a specialist reports `"partial"`. A run where **every** specialist `failed` or timed out is reported as `COMPLETED`.
 - `start_nightly_recalibration` creates a task the orchestrator never cancels on shutdown.
+- *(Carried over from closed PR #69.)* The gateway loads persisted delivery IDs at startup into `delivery_ids` but not into `_delivery_cache_ts`, so they never expire from memory until the next restart. Have `DeliveryCache.load_recent()` return timestamps and populate both.
 
 ## Plan (TDD)
 1. **Red**
